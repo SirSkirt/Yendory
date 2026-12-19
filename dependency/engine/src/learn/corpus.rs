@@ -8,7 +8,7 @@
 //! and the model returned is the best accepted checkpoint (the input model unchanged when no
 //! checkpoint ever improved on it).
 use super::lessons::{grow_vocabulary_from_texts, is_held_out};
-use super::recovery::{same_shape, Fingerprint, Recovery, Snapshot, Timer};
+use super::recovery::{same_shape, Fingerprint, Recovery, Resume, Snapshot, Timer};
 use super::{lr_schedule, Rng, Row};
 use crate::model::{Ablation, Bicameral, Focus};
 use crate::tokenizer::TokenId;
@@ -155,6 +155,11 @@ pub struct PretrainConfig {
     pub keep_dense_reliance: f32,
     pub min_word_count: usize,
     pub seed: u64,
+    /// Streamed corpora (`stream.rs`): read each once, to its end, instead of reading `tokens`
+    /// (which then repeats a stream from its start when it ends).
+    pub one_pass: bool,
+    /// Streamed corpora: chunks shuffled together into one group of training windows.
+    pub pool_chunks: usize,
 }
 
 impl Default for PretrainConfig {
@@ -175,6 +180,8 @@ impl Default for PretrainConfig {
             keep_dense_reliance: 0.5,
             min_word_count: 12,
             seed: 1,
+            one_pass: false,
+            pool_chunks: 4,
         }
     }
 }
@@ -262,6 +269,10 @@ pub enum PretrainEvent {
         part: usize,
     },
     Evaluated(Evaluation),
+    /// A streamed corpus's next chunk is not ready: reading waits for it (`part`: its index).
+    Waiting {
+        part: usize,
+    },
     Finished {
         accepted: bool,
         best_loss: f32,
@@ -345,6 +356,9 @@ pub struct ReadingState {
     /// A check fell due and had not run yet.
     pub due: bool,
     pub evaluations: Vec<Evaluation>,
+    /// Where each streamed corpus was (empty when the corpora are stored).
+    #[serde(default)]
+    pub stream: Vec<StreamPosition>,
 }
 
 /// The judge's record during a reading.
@@ -400,13 +414,13 @@ fn encode_stream(model: &Bicameral, docs: &[String]) -> Result<Vec<TokenId>, Str
     Ok(stream)
 }
 
-fn window_row(stream: &[TokenId], start: usize, len: usize) -> Row {
+pub(crate) fn window_row(stream: &[TokenId], start: usize, len: usize) -> Row {
     let w = &stream[start..start + len + 1];
     Row { ids: w[..len].to_vec(), targets: w[1..].to_vec(), mask: vec![1.; len] }
 }
 
 /// Fixed, evenly spaced held-out windows (the same ones at every evaluation).
-fn eval_rows(stream: &[TokenId], window: usize, count: usize) -> Vec<Row> {
+pub(crate) fn eval_rows(stream: &[TokenId], window: usize, count: usize) -> Vec<Row> {
     if stream.len() < 2 {
         return Vec::new();
     }
@@ -432,8 +446,8 @@ fn mean_loss_with(model: &Bicameral, rows: &[Row], abl: Ablation) -> Result<f32,
 
 /// The start of a held-out document, used as the sample prompt: up to the model's first turn
 /// in a conversation (`... N: `), otherwise its first words.
-fn sample_prompt(corpus: &Corpus) -> String {
-    let doc = corpus.held_out.first().map(String::as_str).unwrap_or("Once upon a time");
+pub(crate) fn sample_prompt(held_out: &[String]) -> String {
+    let doc = held_out.first().map(String::as_str).unwrap_or("Once upon a time");
     if let Some(i) = doc.find("\nN: ").filter(|&i| i < 600) {
         return doc[..i + 4].to_string();
     }
@@ -569,38 +583,14 @@ pub fn pretrain_mix_with(
             return Err(format!("{}: give it a share above 0", p.name));
         }
     }
-    if cfg.batch_size == 0
-        || cfg.window < 2
-        || !cfg.learning_rate.is_finite()
-        || cfg.learning_rate <= 0.
-        || cfg.tokens == 0
-    {
-        return Err("Invalid pre-training settings".into());
-    }
-    let total_share: f32 = parts.iter().map(|p| p.share).sum();
-    let shares: Vec<f32> = parts.iter().map(|p| p.share / total_share).collect();
-    let bicameral = parts.iter().any(|p| p.stage.is_some());
+    check_settings(cfg)?;
+    let heads: Vec<PartHead> = parts
+        .iter()
+        .map(|p| PartHead { name: p.name.clone(), category: p.category, share: p.share, stage: p.stage })
+        .collect();
     let resume = recovery.resume.take();
     let data = if recovery.wanted() || resume.is_some() { parts_fingerprint(parts) } else { 0 };
-    if let Some(r) = &resume {
-        let s = &r.state;
-        if s.cfg != *cfg {
-            return Err("This reading was saved with other settings; start a new reading".into());
-        }
-        if s.data != data {
-            return Err("The corpora changed since this reading was saved; start a new reading".into());
-        }
-        // The working model has the run's vocabulary; the saved model is the run's accepted
-        // checkpoint (same shape) or the model it started from (vocabulary not yet grown).
-        let mut a = r.model.config.clone();
-        let mut b = model.config.clone();
-        (a.vocab, b.vocab) = (0, 0);
-        let fits = if s.accepted_step.is_some() { same_shape(&r.model, model) } else { a == b };
-        if !fits || s.owed.len() != parts.len() || s.step > s.steps {
-            return Err("This recovery snapshot does not match the model; start a new reading".into());
-        }
-    }
-    let start_step = resume.as_ref().map_or(model.step, |r| r.state.start_step);
+    check_resume(model, cfg, data, parts.len(), resume.as_ref())?;
     let mut current = match &resume {
         Some(r) => r.model.clone(),
         None => model.clone(),
@@ -608,19 +598,11 @@ pub fn pretrain_mix_with(
     let mut new_words = resume.as_ref().map_or(0, |r| r.state.new_words);
     // A resumed run's working model already has the words this run learned.
     if cfg.grow_vocabulary && resume.is_none() {
-        let limit = cfg.word_limit.unwrap_or(current.word_capacity());
-        let cap = cfg.max_words.min(limit).max(current.tokenizer.words().len());
-        let words = grow_vocabulary_from_texts(
-            current.tokenizer.words(),
+        new_words = grow_words(
+            &mut current,
+            cfg,
             parts.iter().flat_map(|p| p.corpus.train.iter().map(String::as_str)),
-            cap,
-            cfg.min_word_count,
-        );
-        new_words = words.len() - current.tokenizer.words().len();
-        if words.len() > current.word_capacity() {
-            current = current.with_word_capacity(words.len(), cfg.seed ^ 0x5EED)?;
-        }
-        current.tokenizer.set_words(words);
+        )?;
     }
     let window = cfg.window.min(current.config.max_tokens);
     // At least 24 windows per corpus, so one corpus's check is not decided by a few windows.
@@ -629,18 +611,18 @@ pub fn pretrain_mix_with(
     let mut probes = Vec::new();
     let mut prompts = Vec::new();
     let mut infos = Vec::new();
-    for (p, &share) in parts.iter().zip(&shares) {
+    for (p, h) in parts.iter().zip(&heads) {
         let train = encode_stream(&current, &p.corpus.train)?;
         let held = encode_stream(&current, &p.corpus.held_out)?;
         if train.len() < window + 1 {
             return Err(format!("{} is too small for one training window", p.name));
         }
         probes.push(eval_rows(&held, window, per_part_windows));
-        prompts.push(sample_prompt(&p.corpus));
+        prompts.push(sample_prompt(&p.corpus.held_out));
         infos.push(PartInfo {
             name: p.name.clone(),
             category: p.category,
-            share,
+            share: h.share,
             stage: p.stage,
             train_documents: p.corpus.train.len(),
             held_out_documents: p.corpus.held_out.len(),
@@ -649,8 +631,180 @@ pub fn pretrain_mix_with(
         });
         trains.push(train);
     }
-    let tokens_per_step = (cfg.batch_size * window) as u64;
-    let steps = cfg.tokens.div_ceil(tokens_per_step).max(1);
+    let steps = cfg.tokens.div_ceil((cfg.batch_size * window) as u64).max(1);
+    let prepared = Prepared { current, new_words, window, probes, prompts, infos, steps, one_pass: false };
+    read_loop(
+        model,
+        &heads,
+        cfg,
+        prepared,
+        &mut Stored { trains },
+        data,
+        resume,
+        observer,
+        on_accepted,
+        stop,
+        recovery,
+    )
+}
+
+/// A reading's corpus as the reading loop sees it (its data comes from a [`Feed`]).
+pub(crate) struct PartHead {
+    pub name: String,
+    pub category: Category,
+    pub share: f32,
+    pub stage: Option<crate::learn::session::EducationStage>,
+}
+
+/// A reading ready to run: the working model (with this run's words), the held-out windows
+/// and sample prompts of each corpus, and the run's length in steps.
+pub(crate) struct Prepared {
+    pub current: Bicameral,
+    pub new_words: usize,
+    pub window: usize,
+    pub probes: Vec<Vec<Row>>,
+    pub prompts: Vec<String>,
+    pub infos: Vec<PartInfo>,
+    /// Steps of the run; with `one_pass`, an estimate (the run ends when the data does).
+    pub steps: u64,
+    pub one_pass: bool,
+}
+
+/// Where a reading's training windows come from: stored corpora (random windows) or streams
+/// (`stream.rs`).
+pub(crate) trait Feed {
+    /// Up to `n` training windows of corpus `k`. Fewer, or none, when its data has ended (one
+    /// pass) or `stop` was set while waiting for data; `wait(k)` is called when a stream makes
+    /// the reading wait.
+    fn rows(
+        &mut self,
+        k: usize,
+        n: usize,
+        window: usize,
+        rng: &mut Rng,
+        stop: &AtomicBool,
+        wait: &mut dyn FnMut(usize),
+    ) -> Result<Vec<Row>, String>;
+    /// Corpus `k` has no more data (a stream read once, to its end).
+    fn ended(&self, _k: usize) -> bool {
+        false
+    }
+    /// Where each stream is, for a recovery snapshot (empty for stored corpora).
+    fn positions(&self) -> Vec<StreamPosition> {
+        Vec::new()
+    }
+}
+
+/// Stored corpora: random windows of each corpus's training text.
+struct Stored {
+    trains: Vec<Vec<TokenId>>,
+}
+
+impl Feed for Stored {
+    fn rows(
+        &mut self,
+        k: usize,
+        n: usize,
+        window: usize,
+        rng: &mut Rng,
+        _stop: &AtomicBool,
+        _wait: &mut dyn FnMut(usize),
+    ) -> Result<Vec<Row>, String> {
+        let train = &self.trains[k];
+        Ok((0..n).map(|_| window_row(train, rng.below(train.len() - window), window)).collect())
+    }
+}
+
+/// Where a stream was when a recovery snapshot was taken: the group of chunks being read, the
+/// pass, and the windows of that group already trained on.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StreamPosition {
+    pub group: u64,
+    pub pass: u32,
+    pub taken: u64,
+    pub ended: bool,
+}
+
+pub(crate) fn check_settings(cfg: &PretrainConfig) -> Result<(), String> {
+    if cfg.batch_size == 0
+        || cfg.window < 2
+        || !cfg.learning_rate.is_finite()
+        || cfg.learning_rate <= 0.
+        || (cfg.tokens == 0 && !cfg.one_pass)
+    {
+        return Err("Invalid pre-training settings".into());
+    }
+    Ok(())
+}
+
+/// A snapshot fits this reading: the same settings and data, and a working model of the run's
+/// shape.
+pub(crate) fn check_resume(
+    model: &Bicameral,
+    cfg: &PretrainConfig,
+    data: u64,
+    parts: usize,
+    resume: Option<&Resume<ReadingState>>,
+) -> Result<(), String> {
+    let Some(r) = resume else { return Ok(()) };
+    let s = &r.state;
+    if s.cfg != *cfg {
+        return Err("This reading was saved with other settings; start a new reading".into());
+    }
+    if s.data != data {
+        return Err("The corpora changed since this reading was saved; start a new reading".into());
+    }
+    // The working model has the run's vocabulary; the saved model is the run's accepted
+    // checkpoint (same shape) or the model it started from (vocabulary not yet grown).
+    let mut a = r.model.config.clone();
+    let mut b = model.config.clone();
+    (a.vocab, b.vocab) = (0, 0);
+    let fits = if s.accepted_step.is_some() { same_shape(&r.model, model) } else { a == b };
+    if !fits || s.owed.len() != parts || (!cfg.one_pass && s.step > s.steps) {
+        return Err("This recovery snapshot does not match the model; start a new reading".into());
+    }
+    Ok(())
+}
+
+/// Learns the run's word units from `texts` (up to the limits); returns how many are new.
+pub(crate) fn grow_words<'a>(
+    current: &mut Bicameral,
+    cfg: &PretrainConfig,
+    texts: impl IntoIterator<Item = &'a str>,
+) -> Result<usize, String> {
+    let limit = cfg.word_limit.unwrap_or(current.word_capacity());
+    let cap = cfg.max_words.min(limit).max(current.tokenizer.words().len());
+    let words = grow_vocabulary_from_texts(current.tokenizer.words(), texts, cap, cfg.min_word_count);
+    let new_words = words.len() - current.tokenizer.words().len();
+    if words.len() > current.word_capacity() {
+        *current = current.with_word_capacity(words.len(), cfg.seed ^ 0x5EED)?;
+    }
+    current.tokenizer.set_words(words);
+    Ok(new_words)
+}
+
+/// The reading itself, from prepared corpora and a feed of training windows: interleaves the
+/// corpora by share, checks the held-out loss, keeps the best checkpoint, takes recovery
+/// snapshots.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_loop(
+    model: &Bicameral,
+    parts: &[PartHead],
+    cfg: &PretrainConfig,
+    prepared: Prepared,
+    feed: &mut dyn Feed,
+    data: u64,
+    resume: Option<Resume<ReadingState>>,
+    observer: &mut dyn FnMut(&PretrainEvent),
+    on_accepted: &mut dyn FnMut(&Bicameral) -> Result<(), String>,
+    stop: &AtomicBool,
+    recovery: &mut Recovery<'_, ReadingState>,
+) -> Result<PretrainResult, String> {
+    let Prepared { mut current, new_words, window, probes, prompts, infos, steps, one_pass } = prepared;
+    let total_share: f32 = parts.iter().map(|p| p.share).sum();
+    let shares: Vec<f32> = parts.iter().map(|p| p.share / total_share).collect();
+    let bicameral = parts.iter().any(|p| p.stage.is_some());
+    let start_step = resume.as_ref().map_or(model.step, |r| r.state.start_step);
     let warmup = (steps / 20).clamp(1, 200);
     let eval_every = (steps / cfg.evaluations.max(1) as u64).max(1);
     if resume.as_ref().is_some_and(|r| r.state.steps != steps) {
@@ -720,7 +874,7 @@ pub fn pretrain_mix_with(
     let mut rng = Rng::new(resume.as_ref().map_or(cfg.seed, |r| r.state.rng));
     let (mut since_eval, mut since_n) =
         resume.as_ref().map_or((0., 0), |r| (r.state.since_eval, r.state.since_n));
-    let (mut stopped, mut early_stop) = (false, false);
+    let (mut stopped, mut early_stop, mut data_ended) = (false, false, false);
     let mut tokens = resume.as_ref().map_or(0, |r| r.state.tokens);
     // Interleaving: each step takes the corpus furthest behind its share.
     let mut owed = resume.as_ref().map_or_else(|| vec![0f32; parts.len()], |r| r.state.owed.clone());
@@ -800,7 +954,8 @@ pub fn pretrain_mix_with(
                     tokens: u64,
                     owed: &[f32],
                     since: (f64, usize),
-                    due: bool|
+                    due: bool,
+                    stream: Vec<StreamPosition>|
      -> ReadingState {
         ReadingState {
             cfg: cfg.clone(),
@@ -822,6 +977,7 @@ pub fn pretrain_mix_with(
             since_n: since.1,
             due,
             evaluations: j.evaluations.clone(),
+            stream,
         }
     };
     // Measures a checkpoint: held-out losses, Dense reliance and a sample per corpus.
@@ -850,7 +1006,11 @@ pub fn pretrain_mix_with(
         let join = |h: std::thread::ScopedJoinHandle<'_, Result<Measured, String>>| {
             h.join().map_err(|_| "A held-out check failed".to_string())?
         };
-        for step in first..steps {
+        let mut step = first;
+        loop {
+            if !one_pass && step >= steps {
+                break;
+            }
             if stop.load(Ordering::Acquire) {
                 stopped = true;
                 break;
@@ -860,28 +1020,43 @@ pub fn pretrain_mix_with(
                 early_stop = true;
                 break;
             }
-            for (o, s) in owed.iter_mut().zip(&shares) {
+            // Corpora with data left (a stream read once ends); the run ends with the last.
+            let live: Vec<bool> = (0..parts.len()).map(|k| !feed.ended(k)).collect();
+            if !live.contains(&true) {
+                data_ended = true;
+                break;
+            }
+            for ((o, s), _) in owed.iter_mut().zip(&shares).zip(&live).filter(|(_, &l)| l) {
                 *o += s;
             }
-            let k =
-                (0..parts.len()).max_by(|&a, &b| owed[a].total_cmp(&owed[b]).then(b.cmp(&a))).unwrap_or(0);
+            let k = (0..parts.len())
+                .filter(|&k| live[k])
+                .max_by(|&a, &b| owed[a].total_cmp(&owed[b]).then(b.cmp(&a)))
+                .unwrap_or(0);
             owed[k] -= 1.;
-            let train = &trains[k];
-            let rows: Vec<Row> = (0..cfg.batch_size)
-                .map(|_| window_row(train, rng.below(train.len() - window), window))
-                .collect();
+            let rows = feed.rows(k, cfg.batch_size, window, &mut rng, stop, &mut |part| {
+                observer(&PretrainEvent::Waiting { part })
+            })?;
+            if rows.is_empty() {
+                // Stopped while waiting for data, or this corpus's stream ended.
+                if stop.load(Ordering::Acquire) {
+                    stopped = true;
+                    break;
+                }
+                continue;
+            }
             let lr = lr_schedule(step, cfg.learning_rate, warmup, steps, 0.1);
             let loss =
                 trainer.step(&mut current, &rows, Ablation::default(), lr, focus_of(parts[k].stage))?;
             if !loss.is_finite() {
                 return Err("Training diverged (loss is not finite); try a lower learning rate".into());
             }
-            tokens += tokens_per_step;
+            tokens += (rows.len() * window) as u64;
             since_eval += loss as f64;
             since_n += 1;
             observer(&PretrainEvent::Batch {
                 step: step + 1,
-                steps,
+                steps: steps.max(step + 1),
                 tokens,
                 loss,
                 learning_rate: lr,
@@ -934,11 +1109,27 @@ pub fn pretrain_mix_with(
             }
             done = step + 1;
             // A recovery snapshot, between checks (never while one is being measured).
-            if recovery.wanted() && pending.is_none() && done < steps && timer.due(done) {
+            if recovery.wanted() && pending.is_none() && (one_pass || done < steps) && timer.due(done) {
                 trainer.sync(&mut current)?;
-                let state = state_at(&j, done, &rng, tokens, &owed, (since_eval, since_n), due);
+                let state =
+                    state_at(&j, done, &rng, tokens, &owed, (since_eval, since_n), due, feed.positions());
                 recovery.take(Snapshot { model: &current, extra: None, state: &state, stopped: false })?;
                 timer.reset(done);
+            }
+            step += 1;
+        }
+        // A stream read to its end: the last training is checked too.
+        if data_ended && !early_stop {
+            if let Some(h) = pending.take() {
+                early_stop = judge(&mut j, join(h)?, observer)?;
+            }
+            if !early_stop && since_n > 0 {
+                trainer.sync(&mut current)?;
+                let train_loss = (since_eval / since_n as f64) as f32;
+                since_eval = 0.;
+                since_n = 0;
+                let m = measure(current.clone(), done, tokens, train_loss, None)?;
+                early_stop = judge(&mut j, m, observer)?;
             }
         }
         if let Some(h) = pending.take() {
@@ -954,7 +1145,7 @@ pub fn pretrain_mix_with(
     // run anyway).
     if stopped && !ended && recovery.wanted() {
         trainer.sync(&mut current)?;
-        let state = state_at(&j, done, &rng, tokens, &owed, (since_eval, since_n), due);
+        let state = state_at(&j, done, &rng, tokens, &owed, (since_eval, since_n), due, feed.positions());
         recovery.take(Snapshot { model: &current, extra: None, state: &state, stopped: true })?;
     }
     let ReadingJudge { best, best_loss, evaluations, .. } = j;

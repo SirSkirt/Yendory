@@ -25,6 +25,7 @@ pub mod review;
 pub mod reward;
 pub mod sampling;
 pub mod session;
+pub mod stream;
 
 use crate::model::{Ablation, Bicameral, Focus};
 use crate::tokenizer::TokenId;
