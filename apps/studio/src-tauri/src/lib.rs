@@ -43,6 +43,7 @@ mod rewards;
 mod settings;
 mod skills;
 mod sources;
+mod streams;
 mod study;
 mod trace;
 mod update;
@@ -2165,6 +2166,10 @@ pub fn run() {
             handoff::handed_model,
             network::network_status,
             skills::model_skills,
+            streams::stream_cache,
+            streams::set_stream_cache_gb,
+            streams::clear_stream_cache,
+            streams::stream_sources,
             network::network_connect,
             settings::settings_notices,
             recovery::unfinished_runs,

@@ -66,6 +66,28 @@ Below the plate, each skill's network is drawn layer by layer (pictures, convolu
 goal input, working memory, controls), one dot per unit; every figure is measured from the saved
 weights (the size of each unit's accepted weights, and how far training has moved them since).
 
+## Streamed reading
+
+Reading can read large Hugging Face datasets while they download (Studio 0.9.9, Engine 0.9.8
+`learn::stream`), instead of downloading them whole first: Datasets ▸ Reading Datasets ▸ Stream
+while reading, alone or with corpora on this device.
+
+- Studio (`apps/studio/src-tauri/src/streams.rs`) cuts a dataset's rows, in its Parquet files'
+  order, into chunks of a fixed number of rows (about 4 MB of text) and downloads the next file
+  while Nova reads the current one. The Engine reads a group of chunks ahead of training, shuffles
+  each group's windows together, and waits (saying so) when a download falls behind.
+- Downloaded files stay in `<app data>/streams` up to Global Settings ▸ Storage's limit (20 GB
+  unless changed); past it the files used longest ago are deleted. A second pass or a resumed
+  reading reads cached files without downloading them again.
+- About one document in ten is held out by the stable hash stored corpora use; the first chunk's
+  held-out documents are the checks and its training documents choose the run's new words, which
+  stay fixed for the run.
+- Length: a number of tokens (a stream that ends is read again from its start) or once through the
+  data (every document once; the length is estimated from the dataset's size).
+- Stopped or crashed streamed readings continue from their recovery point, at the same chunk.
+- Added datasets: English Wikipedia and FineWeb-Edu (its 10-billion-token sample). bAbI cannot be
+  streamed (Hugging Face publishes no Parquet files for it).
+
 ## Builds and installing
 
 Every push to `yendory-studio` that changes Studio builds it (`studio-v<version>-dev.<run>`): its

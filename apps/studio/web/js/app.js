@@ -144,6 +144,26 @@ $("globalSettingsClose").addEventListener("click", () => openGlobal(false));
 $("globalScrim").addEventListener("click", () => openGlobal(false));
 document.querySelectorAll(".global-nav [data-global]").forEach(b => b.addEventListener("click", () => showGlobal(b.dataset.global)));
 $("statusLine").addEventListener("click", () => { openGlobal(true); showGlobal("logs"); $("diagnostics").open = true; });
+// Links that open a Global Settings group (e.g. Storage from the Reading Datasets page).
+document.querySelectorAll("[data-open-global]").forEach(a => a.addEventListener("click", e => {
+  e.preventDefault();
+  openGlobal(true);
+  showGlobal(a.dataset.openGlobal);
+}));
+// Global Settings ▸ Storage: the cache of streamed datasets.
+function showStreamCache(c) {
+  if (!c) return;
+  $("streamCacheGb").value = c.limitGb;
+  const used = c.bytes >= 1 << 30 ? `${(c.bytes / (1 << 30)).toFixed(1)} GB` : mb(c.bytes);
+  $("streamCacheUsed").textContent = `In the cache now: ${used} of ${fmt(c.limitGb)} GB.`;
+}
+$("streamCacheGb").addEventListener("change", safe(async () => {
+  showStreamCache(await invoke("set_stream_cache_gb", { gb: Math.round(Number($("streamCacheGb").value)) }));
+}, "Cache limit"));
+$("streamCacheClear").addEventListener("click", safe(async () => {
+  if (!await askYes("Delete every downloaded file of the streamed datasets? Reading them again downloads them again.")) return;
+  showStreamCache(await invoke("clear_stream_cache"));
+}, "Clear the cache"));
 
 // Appearance (Global Settings): theme, interface scale, reduced motion; kept in the settings file.
 const APPEARANCE = { theme: "system", scale: "1", reduceMotion: false };
@@ -1108,12 +1128,42 @@ function renderCorpora() {
   updateReadNote();
 }
 const chosen = () => corporaList.filter(c => mix[c.id]?.read);
+// Datasets streamed while reading (streams.rs), chosen like the corpora (keyed "stream:<id>").
+let streamsList = [];
+const chosenStreams = () => streamsList.filter(s => mix["stream:" + s.id]?.read);
+function renderStreams() {
+  const body = $("streamTable").tBodies[0];
+  body.replaceChildren(...streamsList.map(s => {
+    const m = mix["stream:" + s.id] ??= { read: false, share: 25 };
+    const read = el("input", { type: "checkbox", checked: m.read ? "" : null, onchange: e => { m.read = e.target.checked; updateReadNote(); } });
+    const share = el("input", { type: "number", class: "share", min: 1, max: 100, value: m.share, onchange: e => { m.share = Number(e.target.value) || 1; updateReadNote(); } });
+    return el("tr", {},
+      el("td", {}, read),
+      el("td", {}, s.name, el("div", { class: "note" }, s.description), s.attribution ? el("div", { class: "note" }, "Credit: " + s.attribution) : ""),
+      el("td", {}, CATEGORY[s.category] || s.category),
+      el("td", { class: "num" }, share),
+      el("td", { class: "num" }, s.sizeMb >= 1024 ? `about ${(s.sizeMb / 1024).toFixed(0)} GB` : `about ${fmt(s.sizeMb)} MB`),
+      el("td", {}, s.license));
+  }));
+}
+function showReadLength() {
+  const once = $("readLength").value === "once";
+  $("readTokensLabel").hidden = once;
+  $("readLengthNote").textContent = once
+    ? "Reads every document once, to the end of the data (a streamed dataset to its last row). The length shown while reading is an estimate from the dataset's size."
+    : "Reads this many tokens. A streamed dataset that ends sooner is read again from its start (from the cache).";
+  updateReadNote();
+}
+$("readLength").addEventListener("change", showReadLength);
 function updateReadNote() {
   const steps = Math.ceil(Number($("readTokens").value) / (Number($("readBatch").value) * Number($("readWindow").value)));
-  const parts = chosen();
-  const total = parts.reduce((a, c) => a + mix[c.id].share, 0);
-  const shares = parts.map(c => `${c.name} ${Math.round(100 * mix[c.id].share / total)}%`).join(", ");
-  $("readNote").textContent = !parts.length ? "Tick the corpora to read in the table above."
+  const parts = chosen().map(c => ({ name: c.name, share: mix[c.id].share }))
+    .concat(chosenStreams().map(s => ({ name: `${s.name} (streamed)`, share: mix["stream:" + s.id].share })));
+  const total = parts.reduce((a, c) => a + c.share, 0);
+  const shares = parts.map(c => `${c.name} ${Math.round(100 * c.share / total)}%`).join(", ");
+  const once = $("readLength").value === "once";
+  $("readNote").textContent = !parts.length ? "Tick the corpora or streamed datasets to read on Datasets ▸ Reading Datasets."
+    : once ? `Once through ${shares}, with about 20 held-out checks. Only checkpoints that lower the held-out loss are kept.`
     : Number.isFinite(steps) && steps > 0
       ? `${fmt(steps)} training steps over ${shares}, with about 20 held-out checks. Only checkpoints that lower the held-out loss are kept.`
       : "—";
@@ -1128,7 +1178,7 @@ for (const sel of document.querySelectorAll("#stageMap select")) {
 }
 $("readMode").addEventListener("change", () => { $("stageMap").hidden = $("readMode").value !== "bicameral"; });
 // The Reading page's settings are remembered between runs of the app.
-const READ_FIELDS = ["readTokens", "readBatch", "readRate", "readWindow", "readMaxWords", "readMode", "genDifficulty", "genMb", "importCategory"];
+const READ_FIELDS = ["readLength", "readTokens", "readBatch", "readRate", "readWindow", "readMaxWords", "readMode", "genDifficulty", "genMb", "importCategory"];
 let readSettingsLoaded = false;
 let readSaveTimer = null;
 function readSettings() {
@@ -1279,15 +1329,19 @@ function onDownload(e) {
 }
 
 let readStart = 0;
+let readWaiting = false;
 let readParts = [];
 // The Reading page's settings, as the backend (and a plan's reading step) takes them.
 function readingOptions() {
   const parts = chosen();
-  if (!parts.length) throw new Error("Tick the corpora to read on Train ▸ Reading (download one, generate practice or use a text file first)");
+  const streams = chosenStreams();
+  if (!parts.length && !streams.length) throw new Error("Tick the corpora or streamed datasets to read on Datasets ▸ Reading Datasets (download one, generate practice, use a text file or tick a dataset to stream)");
   const stages = {};
   for (const sel of document.querySelectorAll("#stageMap select")) stages[sel.dataset.cat] = sel.value;
   return {
-    parts: parts.map(c => ({ corpusId: c.id, share: mix[c.id].share })),
+    parts: parts.map(c => ({ corpusId: c.id, share: mix[c.id].share }))
+      .concat(streams.map(s => ({ stream: s.id, share: mix["stream:" + s.id].share }))),
+    onePass: $("readLength").value === "once",
     tokens: Number($("readTokens").value),
     batchSize: Number($("readBatch").value),
     learningRate: Number($("readRate").value),
@@ -1303,8 +1357,9 @@ $("read").addEventListener("click", safe(async () => {
   if (!active) throw new Error("Open or create a model first");
   const options = readingOptions();
   if (!await window.beforeNewRun()) return;
-  const parts = chosen();
+  const parts = chosen().concat(chosenStreams().map(s => ({ name: s.name + " (streamed)" })));
   readParts = parts;
+  $("readStream").hidden = true;
   $("evalTable").tBodies[0].replaceChildren();
   $("readEntry").hidden = false;
   cpuFallback = false;
@@ -1338,6 +1393,12 @@ function onReadEvent(e) {
       log("INFO", `Reading continues from its recovery point after step ${fmt(e.resumed_from)}.`);
     }
   } else if (e.type === "batch") {
+    if (readWaiting) { readWaiting = false; $("readStream").hidden = true; }
+  } else if (e.type === "waiting") {
+    readWaiting = true;
+    const name = readParts[e.part]?.name || "a streamed dataset";
+    $("readStream").textContent = `Waiting for the next part of ${name} to download; reading goes on when it arrives.`;
+    $("readStream").hidden = false;
   } else if (e.type === "evaluated") {
     $("evalTable").tBodies[0].append(el("tr", { class: e.accepted ? "current-row" : "" },
       el("td", { class: "num" }, fmt(e.tokens)),
@@ -1354,6 +1415,8 @@ function onReadEvent(e) {
 }
 function onReadFinished(f) {
   setTeaching(false);
+  readWaiting = false;
+  $("readStream").hidden = true;
   if (f.model) showActive(f.model);
   const text = f.error ? `Reading ended with an error: ${f.error}`
     : f.accepted ? `${f.stopped ? "Stopped" : f.earlyStop ? "Finished early (no further improvement)" : "Finished"} after ${fmt(f.tokens)} tokens: held-out loss ${f.baselineLoss.toFixed(4)} → ${f.bestLoss.toFixed(4)}. The best checkpoint is saved.`
@@ -1780,6 +1843,12 @@ async function boot() {
   await tauri.event.listen("read-event", ev => { try { onReadEvent(ev.payload); } catch (err) { log("ERROR", err); } });
   await tauri.event.listen("read-finished", ev => onReadFinished(ev.payload));
   await tauri.event.listen("corpus-download", ev => onDownload(ev.payload));
+  await tauri.event.listen("stream-progress", ev => {
+    const p = ev.payload;
+    if (!teaching || p.received >= p.size) return;
+    $("readStream").textContent = `${readWaiting ? "Waiting: downloading" : "Downloading ahead:"} ${p.name}, file ${fmt(p.file)} of ${fmt(p.files)} (${mb(p.received)} of ${mb(p.size)}).`;
+    $("readStream").hidden = false;
+  });
   await tauri.event.listen("download-queue", ev => renderDownloadQueue(ev.payload));
   invoke("download_queue").then(renderDownloadQueue).catch(e => log("ERROR", e));
   await tauri.event.listen("benchmark-progress", ev => { $("benchNote").textContent = `Benchmarking: ${ev.payload}…`; });
@@ -1795,6 +1864,10 @@ async function boot() {
   invoke("recovery_minutes").then(m => { $("recoveryMinutes").value = m; }).catch(e => log("ERROR", e));
   invoke("download_resume_on_start").then(on => { $("resumeDownloads").checked = on; }).catch(e => log("ERROR", e));
   sourcesList = await invoke("corpus_sources");
+  try { streamsList = await invoke("stream_sources"); } catch (err) { log("WARN", err); }
+  renderStreams();
+  showReadLength();
+  showStreamCache(await invoke("stream_cache").catch(() => null));
   renderSources();
   familiesList = await invoke("practice_families");
   renderFamilies();

@@ -164,6 +164,35 @@ pub fn sources() -> Vec<Source> {
             },
         },
         Source {
+            id: "wikipedia-en",
+            name: "English Wikipedia",
+            category: Category::Knowledge,
+            description: "Every article of the English Wikipedia (November 2023), the encyclopedia text most language models read. About 11 GB as Parquet files: stream it while reading, or download only the first part you need.",
+            page: "https://huggingface.co/datasets/wikimedia/wikipedia",
+            license: "CC BY-SA 3.0 and GFDL",
+            attribution: "Wikipedia contributors, English Wikipedia (en.wikipedia.org)",
+            size_mb: 20_000,
+            default_mb: 100,
+            fetch: Fetch::HfRows {
+                dataset: "wikimedia/wikipedia",
+                configs: &["20231101.en"],
+                split: "train",
+                convert: wikipedia,
+            },
+        },
+        Source {
+            id: "fineweb-edu",
+            name: "FineWeb-Edu (10 billion token sample)",
+            category: Category::General,
+            description: "Educational web pages chosen from Common Crawl by Hugging Face, the kind of text current language models are pre-trained on; this sample holds about 10 billion tokens (9.7 million pages, about 27 GB as Parquet files). Stream it while reading, or download only the first part you need.",
+            page: "https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu",
+            license: "ODC-By 1.0 (and Common Crawl's terms of use)",
+            attribution: "Hugging Face, FineWeb-Edu (Penedo, Lozhkov et al., 2024), from Common Crawl",
+            size_mb: 45_000,
+            default_mb: 100,
+            fetch: Fetch::HfRows { dataset: "HuggingFaceFW/fineweb-edu", configs: &["sample-10BT"], split: "train", convert: web_text },
+        },
+        Source {
             id: "soda",
             name: "SODA everyday conversations",
             category: Category::Conversation,
@@ -608,6 +637,15 @@ pub fn conversations_from_file(text: &str) -> String {
 
 fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("").trim()
+}
+
+/// A web page's text (FineWeb-Edu): its lines, without blank ones.
+pub fn web_text(row: &Value) -> Vec<String> {
+    let text: Vec<&str> = s(row, "text").lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    vec![text.join("\n")]
 }
 
 /// Simple Wikipedia article: title, then its paragraphs up to the reference sections. Headings

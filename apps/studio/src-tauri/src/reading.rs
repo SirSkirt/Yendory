@@ -1325,12 +1325,20 @@ pub struct ReadOptions {
     /// Transformer, reasoning → Co-op, general → Transformer).
     #[serde(default)]
     stages: std::collections::BTreeMap<String, String>,
+    /// Read each corpus once, to its end, instead of `tokens` (streamed reading).
+    #[serde(default)]
+    one_pass: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadPart {
+    /// A corpus on this device, or (with `stream`) none.
+    #[serde(default)]
     corpus_id: String,
+    /// A dataset streamed while reading (streams.rs): its source id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stream: Option<String>,
     share: f32,
 }
 
@@ -1374,6 +1382,8 @@ pub(crate) struct ReadFinished {
 /// A reading checked and ready to run.
 pub(crate) struct ReadingJob {
     infos: Vec<(CorpusInfo, f32, Option<EducationStage>)>,
+    /// Datasets streamed while reading (after the corpora on this device, in this order).
+    streams: Vec<(Source, f32, Option<EducationStage>)>,
     pub(crate) cfg: PretrainConfig,
     mode: &'static str,
     records: Vec<ReadPartRecord>,
@@ -1404,10 +1414,20 @@ pub(crate) fn reading_job(
         return Err("Give every corpus a share above 0".into());
     }
     let mut infos = Vec::new();
+    let mut streams = Vec::new();
     for p in &options.parts {
-        let info = load_info(app, &p.corpus_id)?;
-        let stage = stage_for(options, info.category)?;
-        infos.push((info, p.share, stage));
+        if let Some(id) = &p.stream {
+            let src = crate::streams::stream_sources()
+                .into_iter()
+                .find(|s| s.id == id.as_str())
+                .ok_or_else(|| format!("{id} cannot be streamed"))?;
+            let stage = stage_for(options, src.category)?;
+            streams.push((src, p.share, stage));
+        } else {
+            let info = load_info(app, &p.corpus_id)?;
+            let stage = stage_for(options, info.category)?;
+            infos.push((info, p.share, stage));
+        }
     }
     let cfg = PretrainConfig {
         tokens: options.tokens,
@@ -1418,6 +1438,7 @@ pub(crate) fn reading_job(
         max_words: options.max_words,
         word_limit,
         seed: now(),
+        one_pass: options.one_pass,
         ..PretrainConfig::default()
     };
     let mode = if options.mode == "bicameral" { "bicameral" } else { "joint" };
@@ -1432,10 +1453,19 @@ pub(crate) fn reading_job(
             license: i.license.clone(),
             attribution: i.attribution.clone(),
         })
+        .chain(streams.iter().map(|(s, share, stage)| ReadPartRecord {
+            name: s.name.into(),
+            sha256: stream_key(s),
+            category: s.category,
+            share: *share,
+            stage: *stage,
+            license: s.license.into(),
+            attribution: s.attribution.into(),
+        }))
         .collect();
     let label = reading_label(app, options);
     let options = serde_json::to_value(options).map_err(|e| e.to_string())?;
-    Ok(ReadingJob { infos, cfg, mode, records, options, label })
+    Ok(ReadingJob { infos, streams, cfg, mode, records, options, label })
 }
 
 /// A short description of a reading, for plans.
@@ -1443,9 +1473,22 @@ pub(crate) fn reading_label(app: &AppHandle, options: &ReadOptions) -> String {
     let names: Vec<String> = options
         .parts
         .iter()
-        .map(|p| load_info(app, &p.corpus_id).map(|i| i.name).unwrap_or_else(|_| "(missing corpus)".into()))
+        .map(|p| match &p.stream {
+            Some(id) => crate::streams::stream_sources()
+                .into_iter()
+                .find(|s| s.id == id.as_str())
+                .map_or_else(|| "(unknown dataset)".into(), |s| format!("{} (streamed)", s.name)),
+            None => {
+                load_info(app, &p.corpus_id).map(|i| i.name).unwrap_or_else(|_| "(missing corpus)".into())
+            }
+        })
         .collect();
-    format!("Reading: {} · {} tokens", names.join(" + "), tokens_text(options.tokens))
+    let length = if options.one_pass {
+        "once through".into()
+    } else {
+        format!("{} tokens", tokens_text(options.tokens))
+    };
+    format!("Reading: {} · {length}", names.join(" + "))
 }
 
 /// Runs a reading on the open model (on the calling thread), saving every accepted checkpoint,
@@ -1466,6 +1509,11 @@ pub(crate) fn run_reading(
         .infos
         .iter()
         .map(|(i, ..)| recovery::DatasetRef { name: i.name.clone(), sha256: i.sha256.clone() })
+        .chain(
+            job.streams
+                .iter()
+                .map(|(s, ..)| recovery::DatasetRef { name: s.name.into(), sha256: stream_key(s) }),
+        )
         .collect();
     let (live, resume) =
         recovery::live_run(app, "reading", &meta, &job.label, &job.options, datasets, &mut ctx)?;
@@ -1498,32 +1546,6 @@ fn read_with(
             "resumedFrom": resume.as_ref().map(|r| r.state.step)}),
     );
     let current = Arc::new(Mutex::new(meta.clone()));
-    let mut parts = Vec::new();
-    for (info, share, stage) in &job.infos {
-        let path = corpus_path(app, &info.id, "txt")?;
-        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        if sha256_hex(text.as_bytes()) != info.sha256 {
-            return Err(format!(
-                "{}: the stored corpus does not match its fingerprint; download or import it again",
-                info.name
-            ));
-        }
-        // A conversation dataset downloaded whole (0.8.3) is read through the full quality
-        // filter, as conversation downloads always were.
-        let text = if info.category == Category::Conversation && info.unfiltered {
-            let (docs, _) = conversation_documents(app, info, &Default::default(), None)?;
-            docs.join(&format!("\n{END_OF_TEXT}\n"))
-        } else {
-            text
-        };
-        parts.push(MixPart {
-            name: info.name.clone(),
-            category: info.category,
-            corpus: Corpus::prepare(&text),
-            share: *share,
-            stage: *stage,
-        });
-    }
     let mut observer = |e: &PretrainEvent| {
         emit(e);
         if !matches!(e, PretrainEvent::Batch { .. }) {
@@ -1553,9 +1575,22 @@ fn read_with(
         on_snapshot: Some(&mut on_snapshot),
         resume,
     };
-    let r = pretrain_mix_with(&model, &parts, &cfg, &mut observer, &mut on_accepted, stop, &mut recovery)?;
+    let r = if job.streams.is_empty() && !cfg.one_pass {
+        let parts = stored_parts(app, job)?;
+        pretrain_mix_with(&model, &parts, &cfg, &mut observer, &mut on_accepted, stop, &mut recovery)?
+    } else {
+        let parts = stream_parts(app, job)?;
+        yendory_engine::learn::stream::pretrain_stream_with(
+            &model,
+            parts,
+            &cfg,
+            &mut observer,
+            &mut on_accepted,
+            stop,
+            &mut recovery,
+        )?
+    };
     drop(recovery);
-    drop(parts);
     let mut meta = current.lock().unwrap().clone();
     meta.read.push(ReadRecord {
         corpus: job.infos.iter().map(|(i, _, _)| i.name.as_str()).collect::<Vec<_>>().join(" + "),
@@ -1604,6 +1639,72 @@ fn read_with(
         early_stop: r.early_stop,
         error: None,
     })
+}
+
+/// What a streamed reading records for a streamed dataset (in place of a corpus's fingerprint).
+fn stream_key(s: &Source) -> String {
+    format!("stream:{}", s.id)
+}
+
+/// A stored corpus's text as reading reads it (checked against its fingerprint). A conversation
+/// dataset downloaded whole (0.8.3) is read through the full quality filter, as conversation
+/// downloads always were.
+fn stored_text(app: &AppHandle, info: &CorpusInfo) -> Res<String> {
+    let path = corpus_path(app, &info.id, "txt")?;
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    if sha256_hex(text.as_bytes()) != info.sha256 {
+        return Err(format!(
+            "{}: the stored corpus does not match its fingerprint; download or import it again",
+            info.name
+        ));
+    }
+    if info.category == Category::Conversation && info.unfiltered {
+        let (docs, _) = conversation_documents(app, info, &Default::default(), None)?;
+        return Ok(docs.join(&format!("\n{END_OF_TEXT}\n")));
+    }
+    Ok(text)
+}
+
+/// A reading's stored corpora, prepared (training and held-out documents).
+fn stored_parts(app: &AppHandle, job: &ReadingJob) -> Res<Vec<MixPart>> {
+    job.infos
+        .iter()
+        .map(|(info, share, stage)| {
+            Ok(MixPart {
+                name: info.name.clone(),
+                category: info.category,
+                corpus: Corpus::prepare(&stored_text(app, info)?),
+                share: *share,
+                stage: *stage,
+            })
+        })
+        .collect()
+}
+
+/// A streamed reading's parts: stored corpora in chunks, then the streamed datasets.
+fn stream_parts(app: &AppHandle, job: &ReadingJob) -> Res<Vec<yendory_engine::learn::stream::StreamPart>> {
+    use yendory_engine::learn::stream::StreamPart;
+    let mut parts = Vec::new();
+    for (info, share, stage) in &job.infos {
+        let docs = split_documents(&normalize_ascii(&stored_text(app, info)?).0);
+        parts.push(StreamPart {
+            name: info.name.clone(),
+            category: info.category,
+            share: *share,
+            stage: *stage,
+            source: Box::new(crate::streams::StoredChunks { id: info.sha256.clone(), docs }),
+        });
+    }
+    for (src, share, stage) in &job.streams {
+        parts.push(StreamPart {
+            name: src.name.into(),
+            category: src.category,
+            share: *share,
+            stage: *stage,
+            source: Box::new(crate::streams::HfStream::new(app, src)?),
+        });
+    }
+    Ok(parts)
 }
 
 #[tauri::command]

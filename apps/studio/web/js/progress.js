@@ -38,7 +38,7 @@ $("read").addEventListener("click", () => {
   Object.assign(readTrack, { checks: 0, kept: 0, best: null, started: performance.now() });
   readCard.set({
     title: `Reading: ${parts.map(c => c.name).join(" + ")}`,
-    subtitle: `${active.name} · ${fmt(Number($("readTokens").value))} tokens${$("readMode").value === "bicameral" ? " · bicameral stages" : ""}`,
+    subtitle: `${active.name} · ${$("readLength")?.value === "once" ? "once through the data" : fmt(Number($("readTokens").value)) + " tokens"}${$("readMode").value === "bicameral" ? " · bicameral stages" : ""}`,
     status: "Preparing", statusKind: "",
     footer: [studyFooter(), deviceText()],
     steps: [
